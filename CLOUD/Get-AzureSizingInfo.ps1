@@ -523,11 +523,26 @@ $backupCostDetails = @()
 $cosmosDBs = @()
 $keyVaultList = @()
 
+# AB-2 remediation: every subscription / management-group token that the user
+# supplies on the command line is validated against a strict allowlist before
+# it reaches a Get-AzSubscription, Set-AzContext or Search-AzGraph call. The
+# regexes below mirror Microsoft's documented identifier rules so a malformed
+# value (or one with shell metacharacters) is rejected up front instead of
+# being passed through into a cmdlet, log line, or KQL query.
+$_re_AzSubscriptionName  = '^[A-Za-z0-9][A-Za-z0-9 ._()\-]{0,62}$'
+$_re_AzSubscriptionId    = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+$_re_AzManagementGroupId = '^[A-Za-z0-9][A-Za-z0-9._()\-]{0,89}$'
+
 switch ($PSCmdlet.ParameterSetName) {
   'Subscriptions' {
     Write-Host "Finding specified subscription(s)..." -ForegroundColor Green
     $subs = @()
     foreach ($subscription in ($Subscriptions -split ',' | ForEach-Object { $_.Trim() })) {
+      if ([string]::IsNullOrWhiteSpace($subscription)) { continue }
+      if ($subscription -notmatch $_re_AzSubscriptionName) {
+        Write-Error "Refusing untrusted -Subscriptions value: '$subscription'"
+        continue
+      }
       Write-Host "Getting subscription information for: $($subscription)..."
       try {
         $subs = $subs + $(Get-AzSubscription -SubscriptionName "$subscription" -TenantId $context.Tenant.Id -ErrorAction Stop)
@@ -542,6 +557,11 @@ switch ($PSCmdlet.ParameterSetName) {
     Write-Host "Finding specified subscription(s)..." -ForegroundColor Green
     $subs = @()
     foreach ($subscription in ($SubscriptionIds -split ',' | ForEach-Object { $_.Trim() })) {
+      if ([string]::IsNullOrWhiteSpace($subscription)) { continue }
+      if ($subscription -notmatch $_re_AzSubscriptionId) {
+        Write-Error "Refusing untrusted -SubscriptionIds value (must be a GUID): '$subscription'"
+        continue
+      }
       Write-Host "Getting subscription information for: $($subscription)..."
       try {
         $subs = $subs + $(Get-AzSubscription -SubscriptionId "$subscription" -TenantId $context.Tenant.Id -ErrorAction Stop)
@@ -580,6 +600,11 @@ switch ($PSCmdlet.ParameterSetName) {
     Write-Host "Gathering subscription information from Management Groups..." -ForegroundColor Green
     $subs = @()
     foreach ($managementGroup in ($ManagementGroups -split ',' | ForEach-Object { $_.Trim() })) {
+      if ([string]::IsNullOrWhiteSpace($managementGroup)) { continue }
+      if ($managementGroup -notmatch $_re_AzManagementGroupId) {
+        Write-Error "Refusing untrusted -ManagementGroups value: '$managementGroup'"
+        continue
+      }
       try {
         $subscriptionNames = $(Search-AzGraph `
           -Query "ResourceContainers | where type =~ 'microsoft.resources/subscriptions'" `

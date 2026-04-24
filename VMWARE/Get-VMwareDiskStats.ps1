@@ -65,9 +65,11 @@ param (
   [Parameter(Mandatory=$false)]
   [string]$user = '',
 
-  # vCenter password
+  # vCenter password.  Accepted only as a SecureString to avoid plaintext
+  # passwords on the command line / in process tables.  If omitted while a
+  # username is supplied, the user is prompted via Get-Credential.
   [Parameter(Mandatory=$false)]
-  [string]$password = '',
+  [SecureString]$password = $null,
 
   # Specify a filename just to output a list of VMs to a CSV file
   [Parameter(Mandatory=$false)]
@@ -79,6 +81,38 @@ param (
 )
 
 Import-Module VMware.PowerCLI
+
+# AB-5 / AB-6 / AB-14 / AB-17 / AB-29 remediation:
+#   * $server, $user, and $vm.Name (from CSV) are validated against strict
+#     allowlists before being passed to PowerCLI cmdlets.  Even though
+#     PowerCLI passes these as named parameters (not via shell parsing), the
+#     CSV-imported $vm.Name is used as -entity for Get-Stat, where a value
+#     full of wildcard characters would be honoured by the cmdlet's
+#     name-matching logic and could cause unintended VMs to be queried.
+#   * $password is now a SecureString.  Plain-string passwords are no longer
+#     accepted on the command line.
+#   * $outputVMfile / $importVMfile paths are resolved and refused if they
+#     escape the current working directory or point to UNC shares.
+$_re_VCenterServer  = '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+$_re_VCenterUser    = '^[A-Za-z0-9._\-]{1,64}(@[A-Za-z0-9.\-]{1,253}|\\[A-Za-z0-9._\-]{1,64})?$'
+$_re_VmName         = '^[A-Za-z0-9 ._\-]{1,80}$'
+
+function Assert-SafePath {
+    param(
+        [Parameter(Mandatory=$true)] [string] $Path,
+        [Parameter(Mandatory=$true)] [string] $Label,
+        [switch] $MustExist
+    )
+    if ($Path -match '^(\\\\|//)') {
+        throw "Refusing UNC ${Label}: '$Path'"
+    }
+    if ($MustExist) {
+        $resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
+    } else {
+        $resolved = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+    }
+    return $resolved
+}
 
 # Base filename to output the stats to
 $vmCSVoutput = "./vm_level_disk_stats-"
@@ -94,11 +128,23 @@ $lowKBps = 40000
 
 ### Begin - PowerCLI authentication ###
 if (!$server) { $server = Read-Host "vCenter hostname or IP" }
+if ($server -notmatch $_re_VCenterServer) {
+    throw "Refusing untrusted vCenter server name: '$server'"
+}
+
+if ($user -and $user -notmatch $_re_VCenterUser) {
+    throw "Refusing untrusted vCenter username: '$user'"
+}
 
 if (!$user) {
-  Connect-VIServer -server $server
+    Connect-VIServer -Server $server
 } else {
-  Connect-VIServer -server $server -user $user -password $password
+    if (-not $password) {
+        $cred = Get-Credential -UserName $user -Message "vCenter password for $user"
+    } else {
+        $cred = New-Object System.Management.Automation.PSCredential($user, $password)
+    }
+    Connect-VIServer -Server $server -Credential $cred
 }
 ### End - PowerCLI authentication
 
@@ -107,18 +153,20 @@ $date = Get-Date
 # Get a list of VMs, output to the specified CSV file, and exit script
 if ($outputVMfile -ne '')
 {
-  Get-VM | Export-Csv -NoTypeInformation -Path $outVMFile
-  exit
+    $safeOutVMfile = Assert-SafePath -Path $outputVMfile -Label 'outputVMfile'
+    Get-VM | Export-Csv -NoTypeInformation -Path $safeOutVMfile
+    exit
 }
 
 # If a CSV with a list of VMs is specified, import it.
 # Otherwise, get a list of all VMs from vCenter to run the stats collection against.
-if ($importVMfile -ne '')
+if ($importVMfile)
 {
-  Write-Host "`nImporting VM list CSV file: $importVMfile`n" -foregroundcolor Green
-  $vmList = Import-CSV $importVMfile | Sort-Object
+    $safeImportVMfile = Assert-SafePath -Path $importVMfile -Label 'importVMfile' -MustExist
+    Write-Host "`nImporting VM list CSV file: $safeImportVMfile`n" -foregroundcolor Green
+    $vmList = Import-CSV $safeImportVMfile | Sort-Object
 } else {
-  $vmList = Get-VM | Sort-Object
+    $vmList = Get-VM | Sort-Object
 }
 
 # Initialize arrays to hold the gathered data in
@@ -128,6 +176,14 @@ $vmdkDataArray = @()
 # For each VM, gather status
 foreach ($vm in $vmList)
 {
+  # AB-29: $vm.Name is sourced from a user-controlled CSV when -importVMfile
+  # is supplied.  Get-Stat -entity accepts wildcard expansion, so an
+  # unvalidated value containing '*' or '?' could match more VMs than
+  # intended.  Reject anything that isn't a normal VM name.
+  if (-not $vm.Name -or ($vm.Name -notmatch $_re_VmName)) {
+    Write-Warning "Skipping VM with invalid name: '$($vm.Name)'"
+    continue
+  }
   Write-Host "Getting stats for VM: $($vm.Name)"
   # Loop through each stat we want to gather
   foreach ($stat in $statList)

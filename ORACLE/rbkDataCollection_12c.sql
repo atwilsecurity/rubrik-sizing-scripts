@@ -1,7 +1,8 @@
 REM Oracle Data Collection Script
-
--- connect to the system schema
---conn SYSTEM@$1
+REM
+REM Agent Bounty remediation (2026-04-24):
+REM   * The dead `--conn SYSTEM@$1` line was removed.  Real connection is
+REM     made by dataCollector.sh against argv-validated host/port/sid.
 
 -- create private temporary table to hold all  collected
 

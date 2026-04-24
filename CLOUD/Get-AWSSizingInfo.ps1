@@ -583,11 +583,37 @@ function getEC2Inventory($qregion, $cred,$awsAccountInfo) {
 
   }
 }
+# --- AB-9 / AB-11 / AB-20 / AB-25 remediation -------------------------------
+# Strict allowlists for any token that flows into a downstream cmdlet, AWS CLI
+# call, log line or filename. AWS region names follow a documented pattern;
+# AWS account IDs are exactly 12 digits; AWS profile names are restricted to
+# safe characters; cross-account role names follow IAM rules.
+$_re_AwsRegion       = '^[a-z]{2}-[a-z]+-\d{1,2}$'
+$_re_AwsAccountId    = '^\d{12}$'
+$_re_AwsProfileName  = '^[A-Za-z0-9._-]{1,64}$'
+$_re_AwsRoleName     = '^[A-Za-z0-9+=,.@_-]{1,64}$'
+
+function Assert-AwsToken {
+    param([string]$Value, [string]$Pattern, [string]$Label)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    if ($Value -notmatch $Pattern) {
+        Write-Error "Refusing untrusted $Label value: '$Value'"
+        return $false
+    }
+    return $true
+}
+# ----------------------------------------------------------------------------
+
 # Monolithic Function to do the work
 function getAWSData($cred) {
   # Set the regions that you want to get EC2 instance and volume details for
   if ($Regions -ne '') {
-    [string[]]$awsRegions = $Regions.split(',')
+    [string[]]$awsRegions = $Regions.split(',') |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { Assert-AwsToken -Value $_ -Pattern $_re_AwsRegion -Label 'Region' }
+    if (-not $awsRegions -or $awsRegions.Count -eq 0) {
+      throw "No valid AWS regions remained after allowlist filtering of -Regions '$Regions'."
+    }
   }
   else {
     try {
@@ -2132,7 +2158,13 @@ elseif ($PSCmdlet.ParameterSetName -eq 'AWSOrganization') {
     exit 1
   }
   if ($UserSpecifiedAccountsFile) {
-    $userAwsAccounts = Get-Content -Path $UserSpecifiedAccountsFile
+    # AB-11 / AB-25 remediation: every account ID read from the file must be a
+    # 12-digit decimal string. Reject anything else BEFORE comparing it against
+    # the AWS account list (no shell metacharacters, no path-traversal-style
+    # tokens can ever leak into a downstream cmdlet or log).
+    $userAwsAccounts = Get-Content -Path $UserSpecifiedAccountsFile |
+      ForEach-Object { $_.Trim() } |
+      Where-Object { Assert-AwsToken -Value $_ -Pattern $_re_AwsAccountId -Label 'UserSpecifiedAccountsFile entry' }
     try {
       $awsAccounts = Get-ORGAccountList @profileLocationOpt -Region $queryRegion | Where-Object {$_.ID -in $($userAwsAccounts)}
     } catch {
@@ -2143,8 +2175,12 @@ elseif ($PSCmdlet.ParameterSetName -eq 'AWSOrganization') {
       exit 1
     }
   } elseif ($UserSpecifiedAccounts) {
+    # AB-11 / AB-20 remediation: same allowlist for the comma-separated value.
+    $userAwsAccounts = $UserSpecifiedAccounts.split(',') |
+      ForEach-Object { $_.Trim() } |
+      Where-Object { Assert-AwsToken -Value $_ -Pattern $_re_AwsAccountId -Label 'UserSpecifiedAccounts entry' }
     try {
-      $awsAccounts = Get-ORGAccountList @profileLocationOpt -Region $queryRegion | Where-Object {$_.ID -in $UserSpecifiedAccounts.split(',')}
+      $awsAccounts = Get-ORGAccountList @profileLocationOpt -Region $queryRegion | Where-Object {$_.ID -in $userAwsAccounts}
     } catch {
       Write-Host ""
       Write-Error "An error occurred:"
@@ -2164,11 +2200,20 @@ elseif ($PSCmdlet.ParameterSetName -eq 'AWSOrganization') {
     }
   }
 
+  # AB-11 / AB-20 remediation: validate the cross-account role name and each
+  # account ID before they are interpolated into the role ARN. The account ID
+  # comes from the AWS Organizations API but a defensive check is cheap.
+  if (-not (Assert-AwsToken -Value $OrgCrossAccountRoleName -Pattern $_re_AwsRoleName -Label 'OrgCrossAccountRoleName')) {
+    exit 1
+  }
   $accountCounter = 1
   foreach ($awsAccount in $awsAccounts) {
     Write-Progress -ID 1 -Activity "Processing account: $($awsAccount.Id):$($awsAccount.Name)" -Status "Account: $($accountCounter) of $($awsAccounts.Count)" -PercentComplete (($accountCounter / $awsAccounts.Count) * 100)
     $accountCounter++
 
+    if (-not (Assert-AwsToken -Value "$($awsAccount.Id)" -Pattern $_re_AwsAccountId -Label 'AWS account id from Organizations')) {
+      continue
+    }
     $roleArn = "arn:$($partitionId):iam::" + $awsAccount.Id + ":role/" + $OrgCrossAccountRoleName
     try {
       $cred = (Use-STSRole @profileLocationOpt -RoleArn $roleArn -RoleSessionName $MyInvocation.MyCommand.Name -Region $queryRegion).Credentials
@@ -2312,12 +2357,20 @@ elseif ($PSCmdlet.ParameterSetName -eq 'CrossAccountRole') {
       exit 1
     }
     if ($UserSpecifiedAccountsFile) {
-      $awsAccounts = Get-Content -Path $UserSpecifiedAccountsFile
+      $awsAccounts = Get-Content -Path $UserSpecifiedAccountsFile |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { Assert-AwsToken -Value $_ -Pattern $_re_AwsAccountId -Label 'UserSpecifiedAccountsFile entry' }
     } elseif ($UserSpecifiedAccounts) {
-      [string[]]$awsAccounts = $UserSpecifiedAccounts.split(',')
+      [string[]]$awsAccounts = $UserSpecifiedAccounts.split(',') |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { Assert-AwsToken -Value $_ -Pattern $_re_AwsAccountId -Label 'UserSpecifiedAccounts entry' }
     }
     else {
       Write-Error "-UserSpecifiedAccounts or -UserSpecifiedAccountsFile parameter must be specified."
+      exit 1
+    }
+    # AB-11 / AB-20 remediation: validate the cross-account role name once.
+    if (-not (Assert-AwsToken -Value $CrossAccountRoleName -Pattern $_re_AwsRoleName -Label 'CrossAccountRoleName')) {
       exit 1
     }
     $accountCounter = 1

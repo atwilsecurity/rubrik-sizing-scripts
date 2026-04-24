@@ -211,6 +211,17 @@ $outputFiles = @(
 # Clear out variable in case it exists
 $projectList = ''
 
+# AB-15 / AB-26 remediation: GCP project IDs follow strict naming rules
+# (6-30 chars, lowercase alpha first, lowercase alphanumerics + hyphens, no
+# trailing hyphen). Reject everything that does not match BEFORE handing the
+# value to `gcloud projects describe`. This keeps shell metacharacters and
+# path-traversal sequences out of every downstream `gcloud --project=...`
+# invocation, log line, and CSV output.
+function Test-GcpProjectId {
+    param([string]$Value)
+    return ($Value -match '^[a-z][a-z0-9-]{4,28}[a-z0-9]$')
+}
+
 # If a file is provided containing the list of files, then import the file
 if ($projectFile -ne '')
 {
@@ -218,6 +229,11 @@ if ($projectFile -ne '')
   $projectList = @()
   foreach ($project in $projectFileContents)
   {
+    $project = $project.Trim()
+    if (-not (Test-GcpProjectId -Value $project)) {
+      Write-Host "Refusing untrusted project id from file: '$project'" -foregroundcolor red
+      continue
+    }
     try {
       $projectJson = gcloud projects describe $project --format=json 2>$null
       if ($projectJson) {
@@ -235,6 +251,11 @@ if ($projectFile -ne '')
   # Else if a comma separated list of projects was provided on the command line, use that
   $projectList = @()
   foreach ($project in $projects.split(',')) {
+    $project = $project.Trim()
+    if (-not (Test-GcpProjectId -Value $project)) {
+      Write-Host "Refusing untrusted -Projects entry: '$project'" -foregroundcolor red
+      continue
+    }
     try {
       $projectJson = gcloud projects describe $project --format=json 2>$null
       if ($projectJson) {

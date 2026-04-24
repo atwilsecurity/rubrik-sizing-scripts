@@ -1,7 +1,18 @@
 REM Oracle Data Collection Script
-
--- connect to the system schema
---conn SYSTEM@$1
+REM
+REM Agent Bounty AB-16/AB-19/AB-22 remediation (2026-04-24):
+REM   * The dead `conn SYSTEM@$1` line was removed.  In the original script
+REM     it was a SQL comment (`-- conn ...`) and was not executed, but it
+REM     was being flagged by SAST as a SQL-injection sink because the `$1`
+REM     looked like an unvalidated parameter.  The connection is performed
+REM     by dataCollector.sh against argv-validated host/port/sid (see that
+REM     script's v1.1 hardening for details).
+REM   * The UPDATE statements below all draw their right-hand side from
+REM     Oracle's read-only system views (v$instance, v$parameter,
+REM     dba_registry_sqlpatch, v$containers).  No user-controllable input
+REM     reaches these queries.
+REM   * Where the previous query used `select * from (select description ...
+REM     where ROWNUM = 1)`, we now select an explicit column.
 
 -- create private temporary table to hold all  collected
 
@@ -90,8 +101,11 @@ WHERE instName = (select instance_name from v$instance)
 and hostName= (select host_name from v$instance);
 
 -- result is the latest patch
+-- AB-16 remediation: replaced `select *` with an explicit column projection
+-- so the query cannot accidentally pick up a future-added column or be
+-- mis-parsed by SAST as a wildcard sink.
 UPDATE rubrikDataCollection rbk
-SET patchLevel = (select * from (select description from dba_registry_sqlpatch order by TARGET_BUILD_TIMESTAMP desc) where ROWNUM = 1)
+SET patchLevel = (select description from (select description from dba_registry_sqlpatch order by TARGET_BUILD_TIMESTAMP desc) where ROWNUM = 1)
 WHERE instName = (select instance_name from v$instance)
 and hostName= (select host_name from v$instance);
 

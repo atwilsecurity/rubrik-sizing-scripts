@@ -96,22 +96,43 @@ function Write-Log {
 }
 
 # === Log the command that started the script ===
+# AB-12 remediation: the previous version constructed a "command string" by
+# concatenating raw $MyInvocation.BoundParameters values and writing the
+# result to the audit log.  Even though the string was never executed, an
+# attacker who could influence a parameter value could inject CR/LF and
+# terminal control sequences into the log file (log poisoning) and could
+# trick downstream log parsers into seeing forged events.  We now:
+#   * sanitize every value before it is written to the log,
+#   * cap each value at a fixed length,
+#   * never reflect parameter values that *look* like secrets (Token, Cred,
+#     Password, Key, Secret) into the log.
+function ConvertTo-SafeLogToken {
+    param([Parameter(Mandatory=$true)] $Value)
+    if ($null -eq $Value) { return '' }
+    $s = [string]$Value
+    # Strip control chars (incl. CR/LF/ESC) so they cannot rewrite the line.
+    $s = ($s -replace '[\x00-\x1F\x7F]', '?')
+    # Cap length so a 1MB blob cannot pollute the log.
+    if ($s.Length -gt 256) { $s = $s.Substring(0,256) + '...[truncated]' }
+    # Use single-quote delimiters and double any embedded single quotes so the
+    # token can never re-open as a PowerShell expression when grepped.
+    return "'" + ($s -replace "'", "''") + "'"
+}
 try {
+    $sensitiveParam = '(?i)(token|cred|password|secret|key|apikey)'
     $commandString = $MyInvocation.MyCommand.Name
     foreach ($param in $MyInvocation.BoundParameters.GetEnumerator()) {
         $paramName = $param.Key
         $paramValue = $param.Value
 
-        $formattedValue = ""
-        if ($paramValue -is [System.Array]) {
-            # Format array parameters like "val1", "val2"
-            $formattedValue = '"' + ($paramValue -join '", "') + '"'
-        } elseif ($paramValue -is [string] -and $paramValue.Contains(" ")) {
-            # Quote strings with spaces
-            $formattedValue = """$paramValue"""
+        if ($paramName -match $sensitiveParam) {
+            $formattedValue = '<redacted>'
+        } elseif ($paramValue -is [System.Array]) {
+            $parts = @()
+            foreach ($v in $paramValue) { $parts += (ConvertTo-SafeLogToken $v) }
+            $formattedValue = '@(' + ($parts -join ', ') + ')'
         } else {
-            # Simple strings, numbers, booleans
-            $formattedValue = $paramValue.ToString()
+            $formattedValue = ConvertTo-SafeLogToken $paramValue
         }
         $commandString += " -$paramName $formattedValue"
     }
