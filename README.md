@@ -21,7 +21,7 @@ across these scripts; the patches below address all twenty-three findings that
 are tractable in script-level code, and document the five remaining findings
 (static read-only Oracle metadata SQL) that are accepted risk.
 
-Maintainer: Wil Ramos &lt;gcp@onevm.io&gt;
+Maintainer: Wil Ramos;
 Review date: 2026-04-24
 
 ### `ORACLE/dataCollector.sh` &mdash; 1 Critical + 6 High
